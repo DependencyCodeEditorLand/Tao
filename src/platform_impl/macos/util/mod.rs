@@ -123,6 +123,7 @@ pub unsafe fn open_emoji_picker() {
   NSApp(mtm).orderFrontCharacterPalette(None);
 }
 
+#[allow(dead_code)]
 pub extern "C-unwind" fn yes(_: &Object, _: Sel) -> Bool {
   Bool::new(true)
 }

@@ -47,7 +47,7 @@ use objc2_app_kit::{
   self as appkit, NSApp, NSApplication, NSApplicationPresentationOptions, NSBackingStoreType,
   NSColor, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventSubtype,
   NSEventType, NSPasteboard, NSRequestUserAttentionType, NSScreen, NSView, NSWindow,
-  NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowFullScreenButton,
+  NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate,
   NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGFloat, CGPoint};
@@ -252,7 +252,6 @@ fn create_window(
     }
     if pl_attrs.titlebar_buttons_hidden {
       for titlebar_button in &[
-        NSWindowFullScreenButton,
         NSWindowButton::MiniaturizeButton,
         NSWindowButton::CloseButton,
         NSWindowButton::ZoomButton,
@@ -471,7 +470,10 @@ impl WindowDelegate {
         set_max_inner_size(&ns_window, max_size);
       }
 
-      // register for drag and drop operations.
+      // `NSFilenamesPboardType` is deprecated but still published by the drag
+      // pasteboard; its replacement changes the payload from path strings to
+      // `NSURL`s, which would require porting `collect_paths` below.
+      #[allow(deprecated)]
       ns_window.registerForDraggedTypes(&NSArray::arrayWithObject(appkit::NSFilenamesPboardType));
     }
 
@@ -1669,6 +1671,9 @@ impl WindowDelegate {
 /// Collects the file paths of a dragging pasteboard, empty if it carries none.
 unsafe fn collect_paths(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> {
   let pb = sender.draggingPasteboard();
+  // Matches the registration above: the pasteboard still answers with an
+  // array of path strings under the deprecated type.
+  #[allow(deprecated)]
   let Some(filenames) = NSPasteboard::propertyListForType(&pb, appkit::NSFilenamesPboardType)
   else {
     return Vec::new();
