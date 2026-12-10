@@ -5,5 +5,5 @@
 [submodule "deps/apk-builder"]
 	path = deps/apk-builder
 	url = ssh://git@github.com/DependencyCodeEditorLand/AndroidRsGlue.git
-	branch = Integration
 	ignore = all
+	branch = Integration
