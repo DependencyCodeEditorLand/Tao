@@ -15,7 +15,10 @@ use std::{
   marker::PhantomData,
   mem, panic,
   rc::Rc,
-  sync::{Arc, LazyLock},
+  sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock,
+  },
   thread,
   time::{Duration, Instant},
 };
@@ -122,6 +125,10 @@ impl<T> WindowData<T> {
 struct ThreadMsgTargetData<T: 'static> {
   event_loop_runner: EventLoopRunnerShared<T>,
   user_event_receiver: Receiver<T>,
+  // Land: true while a `USER_EVENT_MSG_ID` wakeup is outstanding. Senders
+  // only post a message on the false -> true transition; the handler clears
+  // it before draining the channel, so no queued event can miss a wakeup.
+  wakeup_pending: Arc<AtomicBool>,
 }
 
 impl<T> ThreadMsgTargetData<T> {
@@ -138,6 +145,7 @@ pub(crate) enum ProcResult {
 
 pub struct EventLoop<T: 'static> {
   thread_msg_sender: Sender<T>,
+  wakeup_pending: Arc<AtomicBool>,
   window_target: RootELW<T>,
   msg_hook: Option<Box<dyn FnMut(*const c_void) -> bool + 'static>>,
 }
@@ -195,12 +203,13 @@ impl<T: 'static> EventLoop<T> {
 
     let runner_shared = Rc::new(EventLoopRunner::new(thread_msg_target, wait_thread_id));
 
-    let thread_msg_sender =
+    let (thread_msg_sender, wakeup_pending) =
       insert_event_target_window_data::<T>(thread_msg_target, runner_shared.clone());
     raw_input::register_all_mice_and_keyboards_for_raw_input(thread_msg_target, Default::default());
 
     EventLoop {
       thread_msg_sender,
+      wakeup_pending,
       window_target: RootELW {
         p: EventLoopWindowTarget {
           thread_id,
@@ -287,6 +296,7 @@ impl<T: 'static> EventLoop<T> {
     EventLoopProxy {
       target_window: self.window_target.p.thread_msg_target,
       event_send: self.thread_msg_sender.clone(),
+      wakeup_pending: Arc::clone(&self.wakeup_pending),
     }
   }
 }
@@ -537,6 +547,9 @@ impl EventLoopThreadExecutor {
         );
         // This can happen when we outlive the parent [`EventLoopWindowTarget`] at which point the `target_window` has already been destroyed
         if let Err(error) = result {
+          // The message was not queued, so `EXEC_MSG_ID` will never run and
+          // reclaim the boxed closure; drop it here instead of leaking it.
+          drop(Box::from_raw(raw));
           log::error!(
             "PostMessage failed ; is the messages queue full? Error code {} - {}",
             error.code(),
@@ -553,6 +566,7 @@ type ThreadExecFn = Box<Box<dyn FnMut()>>;
 pub struct EventLoopProxy<T: 'static> {
   target_window: HWND,
   event_send: Sender<T>,
+  wakeup_pending: Arc<AtomicBool>,
 }
 unsafe impl<T: Send + 'static> Send for EventLoopProxy<T> {}
 unsafe impl<T: Send + 'static> Sync for EventLoopProxy<T> {}
@@ -562,6 +576,7 @@ impl<T: 'static> Clone for EventLoopProxy<T> {
     Self {
       target_window: self.target_window,
       event_send: self.event_send.clone(),
+      wakeup_pending: Arc::clone(&self.wakeup_pending),
     }
   }
 }
@@ -573,12 +588,28 @@ impl<T: 'static> EventLoopProxy<T> {
         .event_send
         .send(event)
         .map_err(|channel::SendError(x)| EventLoopClosed(x))?;
-      let _ = PostMessageW(
-        Some(self.target_window),
-        *USER_EVENT_MSG_ID,
-        WPARAM(0),
-        LPARAM(0),
-      );
+      // Land: coalesce wakeups. The handler drains every queued event, so one
+      // outstanding `PostMessageW` is enough no matter how many events are
+      // sent. Without this, a burst of cross-thread messages (Tauri eval/emit/
+      // window operations) posted one Win32 message per event and silently
+      // dropped wakeups once the 10,000-message queue filled up, leaving the
+      // event sitting in the channel until some unrelated message arrived.
+      if !self.wakeup_pending.swap(true, Ordering::AcqRel) {
+        if let Err(error) = PostMessageW(
+          Some(self.target_window),
+          *USER_EVENT_MSG_ID,
+          WPARAM(0),
+          LPARAM(0),
+        ) {
+          // The wakeup was not queued, so let the next send retry it.
+          self.wakeup_pending.store(false, Ordering::Release);
+          log::error!(
+            "PostMessage failed ; is the messages queue full? Error code {} - {}",
+            error.code(),
+            error.message()
+          );
+        }
+      }
       Ok(())
     }
   }
@@ -689,18 +720,20 @@ fn create_event_target_window<T: 'static>() -> HWND {
 fn insert_event_target_window_data<T>(
   thread_msg_target: HWND,
   event_loop_runner: EventLoopRunnerShared<T>,
-) -> Sender<T> {
+) -> (Sender<T>, Arc<AtomicBool>) {
   let (tx, rx) = channel::unbounded();
+  let wakeup_pending = Arc::new(AtomicBool::new(false));
 
   let userdata = ThreadMsgTargetData {
     event_loop_runner,
     user_event_receiver: rx,
+    wakeup_pending: Arc::clone(&wakeup_pending),
   };
   let input_ptr = Box::into_raw(Box::new(userdata));
 
   util::SetWindowLongPtrW(thread_msg_target, GWL_USERDATA, input_ptr as isize);
 
-  tx
+  (tx, wakeup_pending)
 }
 
 /// Capture mouse input, allowing `window` to receive mouse events when the cursor is outside of
@@ -2363,6 +2396,10 @@ unsafe extern "system" fn thread_event_target_callback<T: 'static>(
     }
 
     _ if msg == *USER_EVENT_MSG_ID => {
+      // Land: clear the outstanding-wakeup flag before draining. An event
+      // sent from here on sees `false`, posts a fresh wakeup and is either
+      // drained by this loop or by that message - never stranded.
+      userdata.wakeup_pending.store(false, Ordering::Release);
       while let Ok(event) = userdata.user_event_receiver.try_recv() {
         userdata.send_event(Event::UserEvent(event));
       }
