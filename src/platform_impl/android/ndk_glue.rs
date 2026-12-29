@@ -6,11 +6,15 @@ use crate::window::WindowId;
 use crossbeam_channel::Sender;
 pub use jni::{
   self,
-  errors::Result as JniResult,
-  objects::{GlobalRef, JClass, JMap, JObject, JString},
+  errors::{Error as JniError, Result as JniResult},
+  jni_sig, jni_str,
+  objects::{Global, JClass, JMap, JObject, JString, Reference},
   sys::jobject,
-  JNIEnv,
+  Env, EnvUnowned, JValue, Outcome,
 };
+
+/// Cloneable handle for a global reference kept by the Android glue statics.
+pub type GlobalRef = Arc<Global<JObject<'static>>>;
 use log::Level;
 pub use ndk;
 use ndk::{
@@ -144,7 +148,7 @@ pub fn android_log(level: Level, tag: &CStr, msg: &CStr) {
 }
 
 fn find_class<'a>(
-  env: &mut JNIEnv<'a>,
+  env: &mut Env<'a>,
   activity: &JObject<'_>,
   name: String,
 ) -> Result<JClass<'a>, super::JniCallError> {
@@ -152,12 +156,12 @@ fn find_class<'a>(
   let my_class = jni_call_method!(
     env,
     activity,
-    "getAppClass",
-    "(Ljava/lang/String;)Ljava/lang/Class;",
-    &[(&class_name).into()],
+    jni_str!("getAppClass"),
+    jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+    &[JValue::Object(&class_name)],
     l
   )?;
-  Ok(my_class.into())
+  Ok(env.cast_local::<JClass>(my_class)?)
 }
 
 #[derive(Clone, Debug)]
@@ -170,40 +174,41 @@ pub struct AndroidContext {
 
 impl AndroidContext {
   pub fn create_activity(&self, activity_name: &str) -> Result<ActivityId, super::JniCallError> {
-    let vm = unsafe { jni::JavaVM::from_raw(self.java_vm.cast()) }?;
-    let mut env = vm.attach_current_thread_as_daemon()?;
-    let main_activity = unsafe { JObject::from_raw(self.context_jobject.cast()) };
+    let vm = unsafe { jni::JavaVM::from_raw(self.java_vm.cast()) };
+    vm.attach_current_thread(|env| -> Result<ActivityId, super::JniCallError> {
+      let main_activity = unsafe { JObject::from_raw(env, self.context_jobject.cast()) };
 
-    let activity_class = find_class(
-      &mut env,
-      &main_activity,
-      format!("{}/{activity_name}", PACKAGE.get().unwrap()),
-    )?;
+      let activity_class = find_class(
+        env,
+        &main_activity,
+        format!("{}/{activity_name}", PACKAGE.get().unwrap()),
+      )?;
 
-    // keep the senders locked until the sender is registered so `onCreate` (main thread)
-    // can tell this activity was requested by a window, even if it runs before we're done here
-    let mut senders = ACTIVITY_CREATED_SENDERS.lock().unwrap();
-    let activity_id = jni_call_method!(
-      env,
-      &main_activity,
-      "startActivity",
-      "(Ljava/lang/Class;)I",
-      &[(&activity_class).into()],
-      i
-    )?;
+      // keep the senders locked until the sender is registered so `onCreate` (main thread)
+      // can tell this activity was requested by a window, even if it runs before we're done here
+      let mut senders = ACTIVITY_CREATED_SENDERS.lock().unwrap();
+      let activity_id = jni_call_method!(
+        env,
+        &main_activity,
+        jni_str!("startActivity"),
+        jni_sig!("(Ljava/lang/Class;)I"),
+        &[JValue::Object(&activity_class)],
+        i
+      )?;
 
-    let (tx, rx) = crossbeam_channel::bounded(1);
-    senders.insert(activity_id, tx);
-    drop(senders);
-    rx.recv_timeout(Duration::from_secs(5)).map_err(|e| {
-      log::error!("failed to create activity {activity_name}: {e}");
-      super::JniCallError::new(
-        jni::errors::Error::JniCall(jni::errors::JniError::Unknown),
-        Some(e.to_string()),
-      )
-    })?;
+      let (tx, rx) = crossbeam_channel::bounded(1);
+      senders.insert(activity_id, tx);
+      drop(senders);
+      rx.recv_timeout(Duration::from_secs(5)).map_err(|e| {
+        log::error!("failed to create activity {activity_name}: {e}");
+        super::JniCallError::new(
+          jni::errors::Error::JniCall(jni::errors::JniError::Unknown),
+          Some(e.to_string()),
+        )
+      })?;
 
-    Ok(activity_id)
+      Ok(activity_id)
+    })
   }
 }
 
@@ -248,9 +253,9 @@ pub fn content_rect() -> Rect {
   CONTENT_RECT.read().unwrap().clone()
 }
 
-fn activity_id(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> ActivityId {
+fn activity_id(env: &mut Env<'_>, activity: &JObject<'_>) -> ActivityId {
   env
-    .call_method(activity, "getId", "()I", &[])
+    .call_method(activity, jni_str!("getId"), jni_sig!("()I"), &[])
     .unwrap()
     .i()
     .unwrap()
@@ -363,7 +368,7 @@ pub enum WindowEvent {
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onFirstActivityCreate(_env: JNIEnv, _: JClass, main: fn()) {
+pub unsafe fn onFirstActivityCreate(_env: &mut Env<'_>, _: JClass, main: fn()) -> JniResult<()> {
   let logpipe = {
     let mut logpipe: [RawFd; 2] = Default::default();
     libc::pipe(logpipe.as_mut_ptr());
@@ -419,70 +424,76 @@ pub unsafe fn onFirstActivityCreate(_env: JNIEnv, _: JClass, main: fn()) {
   let _mutex_guard = looper_ready
     .wait_while(locked_looper, |looper| looper.is_none())
     .unwrap();
+  Ok(())
 }
 
 #[allow(non_snake_case)]
 pub unsafe fn onCreate(
-  mut env: JNIEnv,
+  env: &mut Env<'_>,
   _jclass: JClass,
   activity: JObject,
-  setup: unsafe fn(&str, JNIEnv, &ThreadLooper, GlobalRef),
-) {
-  let intent =
-    jni_call_method!(env, &activity, "getIntent", "()Landroid/content/Intent;", l).unwrap();
+  setup: unsafe fn(&str, &mut Env<'_>, &ThreadLooper, GlobalRef),
+) -> JniResult<()> {
+  let intent = jni_call_method!(
+    env,
+    &activity,
+    jni_str!("getIntent"),
+    jni_sig!("()Landroid/content/Intent;"),
+    l
+  )?;
 
-  let vm = env.get_java_vm().unwrap();
+  let vm = env.get_java_vm()?;
 
   APPLICATION_CONTEXT.get_or_init(|| {
     let application = jni_call_method!(
       env,
       &activity,
-      "getApplicationContext",
-      "()Landroid/content/Context;",
+      jni_str!("getApplicationContext"),
+      jni_sig!("()Landroid/content/Context;"),
       l
     )
     .unwrap();
-    let application = env.new_global_ref(application).unwrap();
+    let application = Arc::new(env.new_global_ref(application).unwrap());
     ndk_context::initialize_android_context(
-      vm.get_java_vm_pointer() as *mut _,
+      vm.get_raw() as *mut _,
       application.as_obj().as_raw() as *mut _,
     );
     application
   });
 
-  let activity_id = jni_call_method!(env, &activity, "getId", "()I", i).unwrap();
-
-  let activity_name: JString = jni_call_method!(
+  let activity_id = jni_call_method!(
     env,
     &activity,
-    "getLocalClassName",
-    "()Ljava/lang/String;",
+    jni_str!("getId"),
+    jni_sig!("()I"),
+    i
+  )?;
+
+  let activity_name = jni_call_method!(
+    env,
+    &activity,
+    jni_str!("getLocalClassName"),
+    jni_sig!("()Ljava/lang/String;"),
     l
-  )
-  .unwrap()
-  .into();
-  let activity_name = env
-    .get_string(&activity_name)
-    .unwrap()
-    .to_string_lossy()
-    .to_string();
+  )?;
+  let activity_name: JString = unsafe { JString::from_raw(env, activity_name.into_raw()) };
+  let activity_name = activity_name.try_to_string(env)?;
 
   // Initialize global context
   let window_manager = jni_call_method!(
     env,
     &activity,
-    "getWindowManager",
-    "()Landroid/view/WindowManager;",
+    jni_str!("getWindowManager"),
+    jni_sig!("()Landroid/view/WindowManager;"),
     l
   )
   .unwrap();
-  let window_manager = env.new_global_ref(window_manager).unwrap();
+  let window_manager = Arc::new(env.new_global_ref(window_manager).unwrap());
   WINDOW_MANAGER
     .lock()
     .unwrap()
     .insert(activity_id, window_manager);
-  let activity = env.new_global_ref(activity).unwrap();
-  let thread_env = vm.attach_current_thread_as_daemon().unwrap();
+  let activity = Arc::new(env.new_global_ref(activity).unwrap());
 
   let is_first_activity = !FIRST_ACTIVITY_CREATED.swap(true, Ordering::SeqCst);
   let is_recreated = {
@@ -492,7 +503,7 @@ pub unsafe fn onCreate(
     let previous = contexts.insert(
       activity_id,
       AndroidContext {
-        java_vm: vm.get_java_vm_pointer() as *mut _,
+        java_vm: vm.get_raw() as *mut _,
         context_jobject: activity.as_obj().as_raw() as *mut _,
         activity_name,
         window_created: false,
@@ -504,7 +515,7 @@ pub unsafe fn onCreate(
     previous.is_some()
   };
   let looper = ThreadLooper::for_thread().unwrap();
-  setup(PACKAGE.get().unwrap(), thread_env, &looper, activity);
+  setup(PACKAGE.get().unwrap(), env, &looper, activity);
 
   let created_by_window = if let Some(tx) = ACTIVITY_CREATED_SENDERS
     .lock()
@@ -524,12 +535,12 @@ pub unsafe fn onCreate(
     });
   }
 
-  handle_intent(env, intent);
+  handle_intent(env, intent)
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onResume(mut env: JNIEnv, _: JClass, activity: JObject) {
-  let activity_id = activity_id(&mut env, &activity);
+pub unsafe fn onResume(env: &mut Env<'_>, _: JClass, activity: JObject) -> JniResult<()> {
+  let activity_id = activity_id(env, &activity);
   let did_resume = !RESUMED_ACTIVITIES.lock().unwrap().insert(activity_id);
   // first Activity onResume() is called even after onCreate()
   // to match the iOS implementation, we ignore the first resume event
@@ -538,25 +549,27 @@ pub unsafe fn onResume(mut env: JNIEnv, _: JClass, activity: JObject) {
       id: WindowId(super::WindowId(activity_id)),
     });
   }
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onPause(mut env: JNIEnv, _: JClass, activity: JObject) {
-  let activity_id = activity_id(&mut env, &activity);
+pub unsafe fn onPause(env: &mut Env<'_>, _: JClass, activity: JObject) -> JniResult<()> {
+  let activity_id = activity_id(env, &activity);
   wake(Event::Pause {
     id: WindowId(super::WindowId(activity_id)),
   });
+  Ok(())
 }
 
 #[allow(non_snake_case)]
 pub unsafe fn onWindowFocusChanged(
-  mut env: JNIEnv,
+  env: &mut Env<'_>,
   _: JClass,
   activity: JObject,
   has_focus: libc::c_int,
-) {
+) -> JniResult<()> {
   let activity_id = env
-    .call_method(&activity, "getId", "()I", &[])
+    .call_method(&activity, jni_str!("getId"), jni_sig!("()I"), &[])
     .unwrap()
     .i()
     .unwrap();
@@ -565,23 +578,28 @@ pub unsafe fn onWindowFocusChanged(
     event: WindowEvent::Focused(has_focus != 0),
   };
   wake(event);
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onNewIntent(env: JNIEnv, _: JClass, intent: JObject) {
-  handle_intent(env, intent);
+pub unsafe fn onNewIntent(env: &mut Env<'_>, _: JClass, intent: JObject) -> JniResult<()> {
+  handle_intent(env, intent)
 }
 
-pub unsafe fn handle_intent(mut env: JNIEnv, intent: JObject) {
-  let action = jni_call_method!(env, &intent, "getAction", "()Ljava/lang/String;", l)
-    .unwrap()
-    .into();
-  let action = env
-    .get_string(&action)
-    .map(|action| action.to_string_lossy().to_string());
+pub unsafe fn handle_intent(env: &mut Env<'_>, intent: JObject) -> JniResult<()> {
+  let action = jni_call_method!(
+    env,
+    &intent,
+    jni_str!("getAction"),
+    jni_sig!("()Ljava/lang/String;"),
+    l
+  )
+  .unwrap();
+  let action: JString = unsafe { JString::from_raw(env, action.into_raw()) };
+  let action = action.try_to_string(env);
 
   let Ok(action) = action else {
-    return;
+    return Ok(());
   };
 
   // Only handle SEND, SEND_MULTIPLE, and VIEW actions
@@ -589,22 +607,25 @@ pub unsafe fn handle_intent(mut env: JNIEnv, intent: JObject) {
     && action != "android.intent.action.VIEW"
     && action != "android.intent.action.SEND_MULTIPLE"
   {
-    return;
+    return Ok(());
   }
 
   let mut urls = HashSet::new();
 
   // Get intent type (may be null)
-  let intent_type = jni_call_method!(env, &intent, "getType", "()Ljava/lang/String;", l)
-    .ok()
-    .filter(|jstr| !jstr.is_null())
-    .map(|jstr| jstr.into())
-    .and_then(|intent_type: JString| {
-      env
-        .get_string(&intent_type)
-        .ok()
-        .map(|s| s.to_string_lossy().to_string())
-    });
+  let intent_type = jni_call_method!(
+    env,
+    &intent,
+    jni_str!("getType"),
+    jni_sig!("()Ljava/lang/String;"),
+    l
+  )
+  .ok()
+  .filter(|jstr| !jstr.is_null())
+  .and_then(|jstr| {
+    let jstr: JString = unsafe { JString::from_raw(env, jstr.into_raw()) };
+    jstr.try_to_string(env).ok()
+  });
 
   // Handle text/plain intents (EXTRA_TEXT)
   if intent_type.as_deref() == Some("text/plain") {
@@ -612,18 +633,15 @@ pub unsafe fn handle_intent(mut env: JNIEnv, intent: JObject) {
     let extra_text = jni_call_method!(
       env,
       &intent,
-      "getStringExtra",
-      "(Ljava/lang/String;)Ljava/lang/String;",
-      &[(&extra_text_key).into()],
+      jni_str!("getStringExtra"),
+      jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+      &[JValue::Object(&extra_text_key)],
       l
     )
     .ok()
     .and_then(|jstr| {
-      let jstr: JString = jstr.into();
-      env
-        .get_string(&jstr)
-        .ok()
-        .map(|s| s.to_string_lossy().to_string())
+      let jstr: JString = unsafe { JString::from_raw(env, jstr.into_raw()) };
+      jstr.try_to_string(env).ok()
     });
 
     if let Some(text) = extra_text {
@@ -648,8 +666,8 @@ pub unsafe fn handle_intent(mut env: JNIEnv, intent: JObject) {
   let clip_data = jni_call_method!(
     env,
     &intent,
-    "getClipData",
-    "()Landroid/content/ClipData;",
+    jni_str!("getClipData"),
+    jni_sig!("()Landroid/content/ClipData;"),
     l
   )
   .ok()
@@ -657,32 +675,45 @@ pub unsafe fn handle_intent(mut env: JNIEnv, intent: JObject) {
 
   if let Some(clip_data) = clip_data {
     // getItemCount may return null if the intent has only a single uri in which case the uri can be received by getData|String instead.
-    if let Ok(item_count) = jni_call_method!(env, &clip_data, "getItemCount", "()I", i) {
+    if let Ok(item_count) = jni_call_method!(
+      env,
+      &clip_data,
+      jni_str!("getItemCount"),
+      jni_sig!("()I"),
+      i
+    ) {
       for i in 0..item_count {
         let clip_item = jni_call_method!(
           env,
           &clip_data,
-          "getItemAt",
-          "(I)Landroid/content/ClipData$Item;",
+          jni_str!("getItemAt"),
+          jni_sig!("(I)Landroid/content/ClipData$Item;"),
           &[i.into()],
           l
         )
         .unwrap();
 
-        let uri = jni_call_method!(env, &clip_item, "getUri", "()Landroid/net/Uri;", l)
-          .ok()
-          .filter(|uri| !uri.is_null());
+        let uri = jni_call_method!(
+          env,
+          &clip_item,
+          jni_str!("getUri"),
+          jni_sig!("()Landroid/net/Uri;"),
+          l
+        )
+        .ok()
+        .filter(|uri| !uri.is_null());
 
         if let Some(uri) = uri {
-          let uri_string: JString =
-            jni_call_method!(env, &uri, "toString", "()Ljava/lang/String;", l)
-              .unwrap()
-              .into();
-          let uri_str = env
-            .get_string(&uri_string)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+          let uri_string = jni_call_method!(
+            env,
+            &uri,
+            jni_str!("toString"),
+            jni_sig!("()Ljava/lang/String;"),
+            l
+          )
+          .unwrap();
+          let uri_string: JString = unsafe { JString::from_raw(env, uri_string.into_raw()) };
+          let uri_str = uri_string.try_to_string(env).unwrap();
           if let Ok(url) = url::Url::parse(&uri_str) {
             urls.insert(url);
           } else {
@@ -694,33 +725,40 @@ pub unsafe fn handle_intent(mut env: JNIEnv, intent: JObject) {
   }
 
   // Handle EXTRA_STREAM (for file sharing)
-  let extras = jni_call_method!(env, &intent, "getExtras", "()Landroid/os/Bundle;", l)
-    .ok()
-    .filter(|extras| !extras.is_null());
+  let extras = jni_call_method!(
+    env,
+    &intent,
+    jni_str!("getExtras"),
+    jni_sig!("()Landroid/os/Bundle;"),
+    l
+  )
+  .ok()
+  .filter(|extras| !extras.is_null());
 
   if let Some(extras) = extras {
     let extra_stream_key = env.new_string("android.intent.extra.STREAM").unwrap();
     let extra_stream = jni_call_method!(
       env,
       &extras,
-      "get",
-      "(Ljava/lang/String;)Ljava/lang/Object;",
-      &[(&extra_stream_key).into()],
+      jni_str!("get"),
+      jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+      &[JValue::Object(&extra_stream_key)],
       l
     )
     .ok()
     .filter(|extra_stream| !extra_stream.is_null());
 
     if let Some(stream_uri) = extra_stream {
-      let uri_string: JString =
-        jni_call_method!(env, &stream_uri, "toString", "()Ljava/lang/String;", l)
-          .unwrap()
-          .into();
-      let uri_str = env
-        .get_string(&uri_string)
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
+      let uri_string = jni_call_method!(
+        env,
+        &stream_uri,
+        jni_str!("toString"),
+        jni_sig!("()Ljava/lang/String;"),
+        l
+      )
+      .unwrap();
+      let uri_string: JString = unsafe { JString::from_raw(env, uri_string.into_raw()) };
+      let uri_str = uri_string.try_to_string(env).unwrap();
       if let Ok(url) = url::Url::parse(&uri_str) {
         urls.insert(url);
       } else {
@@ -731,16 +769,19 @@ pub unsafe fn handle_intent(mut env: JNIEnv, intent: JObject) {
 
   // Handle getDataString() for VIEW intents (deeplinks)
   if action == "android.intent.action.VIEW" {
-    let data_string = jni_call_method!(env, &intent, "getDataString", "()Ljava/lang/String;", l)
-      .ok()
-      .filter(|data_string| !data_string.is_null())
-      .and_then(|jstr| {
-        let jstr: JString = jstr.into();
-        env
-          .get_string(&jstr)
-          .ok()
-          .map(|s| s.to_string_lossy().to_string())
-      });
+    let data_string = jni_call_method!(
+      env,
+      &intent,
+      jni_str!("getDataString"),
+      jni_sig!("()Ljava/lang/String;"),
+      l
+    )
+    .ok()
+    .filter(|data_string| !data_string.is_null())
+    .and_then(|jstr| {
+      let jstr: JString = unsafe { JString::from_raw(env, jstr.into_raw()) };
+      jstr.try_to_string(env).ok()
+    });
 
     if let Some(data_str) = data_string {
       if let Ok(url) = url::Url::parse(&data_str) {
@@ -757,36 +798,45 @@ pub unsafe fn handle_intent(mut env: JNIEnv, intent: JObject) {
     INTENT_URLS.lock().unwrap().extend(urls);
     wake(Event::Opened);
   }
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onStart(mut env: JNIEnv, _: JClass, activity: JObject) {
-  let activity_id = activity_id(&mut env, &activity);
+pub unsafe fn onStart(env: &mut Env<'_>, _: JClass, activity: JObject) -> JniResult<()> {
+  let activity_id = activity_id(env, &activity);
   wake(Event::WindowEvent {
     id: WindowId(super::WindowId(activity_id)),
     event: WindowEvent::Started,
   });
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onStop(mut env: JNIEnv, _: JClass, activity: JObject) {
-  let activity_id = activity_id(&mut env, &activity);
+pub unsafe fn onStop(env: &mut Env<'_>, _: JClass, activity: JObject) -> JniResult<()> {
+  let activity_id = activity_id(env, &activity);
   wake(Event::WindowEvent {
     id: WindowId(super::WindowId(activity_id)),
     event: WindowEvent::Stopped,
   });
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onDestroy(mut env: JNIEnv, _: JClass, activity: JObject) {
+pub unsafe fn onDestroy(env: &mut Env<'_>, _: JClass, activity: JObject) -> JniResult<()> {
   let activity_id = env
-    .call_method(&activity, "getId", "()I", &[])
+    .call_method(&activity, jni_str!("getId"), jni_sig!("()I"), &[])
     .unwrap()
     .i()
     .unwrap();
 
-  let is_changing_configurations =
-    jni_call_method!(env, &activity, "isChangingConfigurations", "()Z", z).unwrap();
+  let is_changing_configurations = jni_call_method!(
+    env,
+    &activity,
+    jni_str!("isChangingConfigurations"),
+    jni_sig!("()Z"),
+    z
+  )
+  .unwrap();
 
   // keep our Rust window references alive when the activity is going to be recreated due to configuration changes
   // e.g. rotation, multi window mode change etc
@@ -799,6 +849,7 @@ pub unsafe fn onDestroy(mut env: JNIEnv, _: JClass, activity: JObject) {
     WINDOW_MANAGER.lock().unwrap().remove(&activity_id);
     RESUMED_ACTIVITIES.lock().unwrap().remove(&activity_id);
   }
+  Ok(())
 }
 
 ///////////////////////////////////////////////
@@ -806,8 +857,9 @@ pub unsafe fn onDestroy(mut env: JNIEnv, _: JClass, activity: JObject) {
 ///////////////////////////////////////////////
 
 #[allow(non_snake_case)]
-pub unsafe fn onLowMemory(_: JNIEnv, _: JClass) {
+pub unsafe fn onLowMemory(_: &mut Env<'_>, _: JClass) -> JniResult<()> {
   wake(Event::LowMemory);
+  Ok(())
 }
 
 /*

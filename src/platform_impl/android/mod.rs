@@ -64,15 +64,23 @@ macro_rules! jni_handle_error {
   ($env:ident, $e:expr) => {{
     let e = $e;
     let message = (|| -> jni::errors::Result<Option<String>> {
-      if $env.exception_check()? {
-        let throwable = $env.exception_occurred()?;
-        $env.exception_clear()?;
+      if $env.exception_check() {
+        let throwable = $env.exception_occurred();
+        $env.exception_clear();
 
-        let message = $env
-          .call_method(&throwable, "toString", "()Ljava/lang/String;", &[])?
-          .l()?;
-        let message: jni::objects::JString = message.into();
-        return $env.get_string(&message).map(|s| Some(s.into()));
+        if let Some(throwable) = throwable {
+          let message = $env
+            .call_method(
+              &throwable,
+              jni::jni_str!("toString"),
+              jni::jni_sig!("()Ljava/lang/String;"),
+              &[],
+            )?
+            .l()?;
+          let message: jni::objects::JString =
+            unsafe { jni::objects::JString::from_raw($env, message.into_raw()) };
+          return message.try_to_string($env).map(Some);
+        }
       }
 
       Ok(None)
@@ -994,56 +1002,75 @@ pub(crate) use crate::icon::NoIcon as PlatformIcon;
 pub struct MonitorHandle;
 
 fn current_window_metrics_size(
-  env: &mut jni::JNIEnv<'_>,
+  env: &mut jni::Env<'_>,
   window_manager: &jni::objects::JObject<'_>,
 ) -> Option<PhysicalSize<u32>> {
   let metrics = jni_call_method!(
     env,
     window_manager,
-    "getCurrentWindowMetrics",
-    "()Landroid/view/WindowMetrics;",
+    jni::jni_str!("getCurrentWindowMetrics"),
+    jni::jni_sig!("()Landroid/view/WindowMetrics;"),
     l
   )
   .ok()?;
 
-  let rect = jni_call_method!(env, &metrics, "getBounds", "()Landroid/graphics/Rect;", l).ok()?;
-  let width = jni_call_method!(env, &rect, "width", "()I", i).ok()?;
-  let height = jni_call_method!(env, &rect, "height", "()I", i).ok()?;
+  let rect = jni_call_method!(
+    env,
+    &metrics,
+    jni::jni_str!("getBounds"),
+    jni::jni_sig!("()Landroid/graphics/Rect;"),
+    l
+  )
+  .ok()?;
+  let width = jni_call_method!(env, &rect, jni::jni_str!("width"), jni::jni_sig!("()I"), i).ok()?;
+  let height = jni_call_method!(env, &rect, jni::jni_str!("height"), jni::jni_sig!("()I"), i).ok()?;
   Some(PhysicalSize::new(width as u32, height as u32))
 }
 
 fn legacy_display_metrics_size(
-  env: &mut jni::JNIEnv<'_>,
+  env: &mut jni::Env<'_>,
   window_manager: &jni::objects::JObject<'_>,
 ) -> Option<PhysicalSize<u32>> {
   let display = jni_call_method!(
     env,
     window_manager,
-    "getDefaultDisplay",
-    "()Landroid/view/Display;",
+    jni::jni_str!("getDefaultDisplay"),
+    jni::jni_sig!("()Landroid/view/Display;"),
     l
   )
   .ok()?;
   let display_metrics = env
-    .new_object("android/util/DisplayMetrics", "()V", &[])
+    .new_object(
+      jni::jni_str!("android/util/DisplayMetrics"),
+      jni::jni_sig!("()V"),
+      &[],
+    )
     .ok()?;
 
   jni_call_method!(
     env,
     &display,
-    "getRealMetrics",
-    "(Landroid/util/DisplayMetrics;)V",
-    &[(&display_metrics).into()],
+    jni::jni_str!("getRealMetrics"),
+    jni::jni_sig!("(Landroid/util/DisplayMetrics;)V"),
+    &[jni::JValue::Object(&display_metrics)],
     v
   )
   .ok()?;
 
   let width = env
-    .get_field(&display_metrics, "widthPixels", "I")
+    .get_field(
+      &display_metrics,
+      jni::jni_str!("widthPixels"),
+      jni::jni_sig!("I"),
+    )
     .and_then(|v| v.i())
     .ok()?;
   let height = env
-    .get_field(&display_metrics, "heightPixels", "I")
+    .get_field(
+      &display_metrics,
+      jni::jni_str!("heightPixels"),
+      jni::jni_sig!("I"),
+    )
     .and_then(|v| v.i())
     .ok()?;
 
@@ -1066,30 +1093,32 @@ impl MonitorHandle {
     let Some(ctx) = ndk_glue::main_android_context() else {
       return PhysicalSize::new(0, 0);
     };
-    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.java_vm.cast()) }) else {
-      return PhysicalSize::new(0, 0);
-    };
-    let Ok(mut env) = vm.attach_current_thread() else {
-      return PhysicalSize::new(0, 0);
-    };
-    let window_manager = w.as_obj();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.java_vm.cast()) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<PhysicalSize<u32>> {
+      let window_manager = w.as_obj();
 
-    let sdk_int = env
-      .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
-      .and_then(|v| v.i())
-      .unwrap_or(0);
+      let sdk_int = env
+        .get_static_field(
+          jni::jni_str!("android/os/Build$VERSION"),
+          jni::jni_str!("SDK_INT"),
+          jni::jni_sig!("I"),
+        )
+        .and_then(|v| v.i())
+        .unwrap_or(0);
 
-    let metrics_size = if sdk_int >= 30 {
-      current_window_metrics_size(&mut env, window_manager)
-    } else {
-      legacy_display_metrics_size(&mut env, window_manager)
-    };
+      let metrics_size = if sdk_int >= 30 {
+        current_window_metrics_size(env, window_manager)
+      } else {
+        legacy_display_metrics_size(env, window_manager)
+      };
 
-    if metrics_size.is_none() && env.exception_check().unwrap_or(false) {
-      let _ = env.exception_clear();
-    }
+      if metrics_size.is_none() && env.exception_check() {
+        let _ = env.exception_clear();
+      }
 
-    metrics_size.unwrap_or(PhysicalSize::new(0, 0))
+      Ok(metrics_size.unwrap_or(PhysicalSize::new(0, 0)))
+    })
+    .unwrap_or(PhysicalSize::new(0, 0))
   }
 
   pub fn position(&self) -> PhysicalPosition<i32> {
